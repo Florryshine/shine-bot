@@ -1,0 +1,28 @@
+name: Shine Bot checks
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master, "fix/shine-bot-phase1-core-reliability"]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+        env:
+          TELEGRAM_BOT_TOKEN: test-token
+          GROQ_API_KEY: test-key
+          GOOGLE_SHEET_ID: test-sheet
+          GOOGLE_SERVICE_ACCOUNT_CREDENTIALS: '{"client_email":"test@example.com","private_key":"test"}'
