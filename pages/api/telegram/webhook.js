@@ -33,13 +33,24 @@ export const config = { maxDuration: 60 };
 // Defaults (dependency wiring). Tests inject fakes via handleUpdate deps.
 // ---------------------------------------------------------------------------
 async function defaultDeps() {
-  const [store, sheets] = await Promise.all([
-    getStore(),
-    import('../../../lib/googleSheets.js'),
-  ]);
   const telegram = makeTelegramClient();
-  const broadcast = makeBroadcastEngine({ store, telegram, sheetsModule: sheets.default });
-  return { store, telegram, sheets: sheets.default, broadcast };
+  let store;
+  let sheetsModule = null;
+  try {
+    store = await getStore();
+  } catch (error) {
+    logger.error(`persistent store unavailable; using temporary memory store: ${error.message}`);
+    const { makeMemoryStore } = await import('../../../lib/store/memoryStore.js');
+    store = makeMemoryStore();
+  }
+  try {
+    const sheets = await import('../../../lib/googleSheets.js');
+    sheetsModule = sheets.default;
+  } catch (error) {
+    logger.error(`Google Sheets module unavailable: ${error.message}`);
+  }
+  const broadcast = makeBroadcastEngine({ store, telegram, sheetsModule });
+  return { store, telegram, sheets: sheetsModule, broadcast };
 }
 
 function isAdminUser(userId) {
@@ -69,13 +80,20 @@ async function handleStudentPrivate(message, deps) {
   logger.student(chatId, firstName, text || '[media]');
 
   // Resolve student (or auto-register — v1 behaviour preserved).
-  let student = await sheets.findStudentByTelegramId(chatId);
+  let student = null;
   let isNew = false;
-  if (!student) {
-    const registered = await sheets.addNewStudent(chatId, firstName);
-    if (registered) {
+  if (sheets) {
+    try {
       student = await sheets.findStudentByTelegramId(chatId);
-      isNew = true;
+      if (!student) {
+        const registered = await sheets.addNewStudent(chatId, firstName);
+        if (registered) {
+          student = await sheets.findStudentByTelegramId(chatId);
+          isNew = Boolean(student);
+        }
+      }
+    } catch (error) {
+      logger.error(`student profile lookup failed; continuing without profile: ${error.message}`);
     }
   }
   if (!student) {
@@ -90,11 +108,15 @@ async function handleStudentPrivate(message, deps) {
   // this same message through the normal pipeline — v1 swallowed it, which is
   // why Florry never saw what a new student first said (audit Q8).
   if (isNew) {
-    const welcome = await deps.welcome(firstName);
-    await telegram.sendMessage(chatId, welcome);
-    const helpText = `🎯 <b>Here's what I can do for you:</b>\n\n/today - Get today's study task\n/progress - Check your progress\n/weak - Focus on weak subjects\n/chat - Chat with me about anything\n/help - Show this menu\n\nOr just type any question and I'll answer! 💪`;
-    await telegram.sendMessage(chatId, helpText);
-    if (student) await sheets.touchStudent(student.row_number);
+    try {
+      const welcome = await deps.welcome(firstName);
+      await telegram.sendMessage(chatId, welcome);
+      const helpText = `🎯 <b>Here's what I can do for you:</b>\n\n/today - Get today's study task\n/progress - Check your progress\n/weak - Focus on weak subjects\n/chat - Chat with me about anything\n/help - Show this menu\n\nOr just type any question and I'll answer! 💪`;
+      await telegram.sendMessage(chatId, helpText);
+    } catch (error) {
+      logger.warn(`new-student welcome could not be delivered: ${error.message}`);
+    }
+    if (student && sheets) await sheets.touchStudent(student.row_number).catch(() => {});
   }
 
   // ---- Media without text: mirror + acknowledge, no AI answer needed ----
@@ -145,9 +167,20 @@ async function handleStudentPrivate(message, deps) {
   }
 
   // ---- Phase 3: intelligent routing ----
-  const history = await store.getConversation(chatId, appConfig.conversationHistoryTurns);
+  let history = [];
+  try {
+    history = await store.getConversation(chatId, appConfig.conversationHistoryTurns);
+  } catch (error) {
+    logger.warn(`conversation history unavailable; continuing without context: ${error.message}`);
+  }
   const recentContext = history.slice(-6).map((h) => `${h.role === 'assistant' ? 'Shine' : 'Student'}: ${h.content}`).join('\n');
-  const classification = await deps.classify({ student, messageText: text, recentContext });
+  let classification;
+  try {
+    classification = await deps.classify({ student, messageText: text, recentContext });
+  } catch (error) {
+    logger.error(`message classification failed; using general-chat fallback: ${error.message}`);
+    classification = { category: 'green', topic: 'classifier_unavailable', is_academic: false, reason: 'classifier unavailable', source: 'fallback' };
+  }
   logger.info(`route chat=${chatId} category=${classification.category} topic=${classification.topic} (${classification.source})`);
 
   // Mirror the student's message to the mentorship inbox (all categories).
@@ -158,8 +191,10 @@ async function handleStudentPrivate(message, deps) {
     urgency: classification.category === 'red',
   });
 
-  await store.appendConversation(chatId, conversationId, 'user', text);
-  if (student) await sheets.touchStudent(student.row_number);
+  await store.appendConversation(chatId, conversationId, 'user', text).catch((error) => {
+    logger.warn(`could not persist incoming conversation: ${error.message}`);
+  });
+  if (student && sheets) await sheets.touchStudent(student.row_number).catch(() => {});
 
   let reply = null;
   let route = classification.category;
@@ -194,8 +229,10 @@ async function handleStudentPrivate(message, deps) {
       kind: 'ai', classification, text: reply,
       studentMessageId: { chatId, messageId: message.message_id },
     });
-    await store.appendConversation(chatId, conversationId, 'assistant', reply);
-    if (student) await sheets.updateLastMessageSent(student.row_number, new Date().toISOString().split('T')[0]);
+    await store.appendConversation(chatId, conversationId, 'assistant', reply).catch((error) => {
+      logger.warn(`could not persist AI response: ${error.message}`);
+    });
+    if (student && sheets) await sheets.updateLastMessageSent(student.row_number, new Date().toISOString().split('T')[0]).catch(() => {});
   }
 
   return { handled: true, route, category: classification.category };
@@ -316,14 +353,16 @@ export async function processRequest(req, res, depsProvider = defaultDeps) {
 
   // Phase 8: webhook secret validation. Telegram sends the secret we registered
   // via setWebhook in the x-telegram-bot-api-secret-token header.
+  if (!appConfig.webhookSecret && appConfig.isProduction) {
+    logger.error('webhook disabled: TELEGRAM_WEBHOOK_SECRET is required in production');
+    return res.status(503).json({ error: 'Webhook security is not configured' });
+  }
   if (appConfig.webhookSecret) {
     const got = req.headers['x-telegram-bot-api-secret-token'];
     if (got !== appConfig.webhookSecret) {
       logger.warn('webhook rejected: bad or missing secret token');
       return res.status(401).json({ error: 'Unauthorized' });
     }
-  } else if (appConfig.isProduction) {
-    logger.warn('TELEGRAM_WEBHOOK_SECRET unset in production — webhook accepts any caller');
   }
 
   let update;
@@ -336,9 +375,16 @@ export async function processRequest(req, res, depsProvider = defaultDeps) {
     return res.status(200).json({ ok: true, skipped: 'empty' });
   }
 
-  // Phase 8: update deduplication (Telegram retries on timeout/failure).
-  const deps = await depsProvider();
   const updateId = update.update_id;
+  let deps;
+  try {
+    deps = await depsProvider();
+  } catch (error) {
+    logger.error(`webhook dependency initialization failed for update ${updateId}: ${error.message}`);
+    return res.status(200).json({ ok: false, error: 'initialization_failed' });
+  }
+
+  // Phase 8: update deduplication (Telegram retries on timeout/failure).
   try {
     if (updateId !== undefined && (await deps.store.isUpdateProcessed(updateId))) {
       return res.status(200).json({ ok: true, duplicate: true });
