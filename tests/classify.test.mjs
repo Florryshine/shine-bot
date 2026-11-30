@@ -58,11 +58,32 @@ test('classifyMessage: unknown LLM category → safe default ORANGE', async () =
   assert.equal(r.category, 'orange');
 });
 
-test('classifyMessage: classifier failure → ORANGE (favour human review)', async () => {
+test('classifyMessage: classifier outage keeps a simple greeting on GREEN', async () => {
   const groqLike = {
     chat: { completions: { create: async () => { throw new Error('boom'); } } },
   };
-  const r = await classifyMessage({ student: { name: 'Ada' }, messageText: 'explain electrolysis', overrides: { groqLike } });
+  const r = await classifyMessage({ student: { name: 'Ada' }, messageText: 'Hi', overrides: { groqLike } });
+  assert.equal(r.category, 'green');
+  assert.equal(r.is_academic, false);
+  assert.equal(r.topic, 'general_chat');
+  assert.equal(r.source, 'fallback');
+});
+
+test('classifyMessage: classifier outage keeps academic questions on tutor route', async () => {
+  const groqLike = {
+    chat: { completions: { create: async () => { throw new Error('boom'); } } },
+  };
+  const r = await classifyMessage({ student: { name: 'Ada' }, messageText: 'What is a noun?', overrides: { groqLike } });
+  assert.equal(r.category, 'green');
+  assert.equal(r.is_academic, true);
+  assert.equal(r.topic, 'academic_question');
+});
+
+test('classifyMessage: classifier outage keeps clear distress with human mentor', async () => {
+  const groqLike = {
+    chat: { completions: { create: async () => { throw new Error('boom'); } } },
+  };
+  const r = await classifyMessage({ student: { name: 'Ada' }, messageText: 'I feel hopeless and lonely', overrides: { groqLike } });
   assert.equal(r.category, 'orange');
-  assert.equal(r.topic, 'classifier_error');
+  assert.equal(r.is_academic, false);
 });
