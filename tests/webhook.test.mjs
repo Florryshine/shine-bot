@@ -206,15 +206,35 @@ test('HTTP layer: valid secret processes; duplicate update_id → duplicate:true
   assert.equal(d.telegram.calls.length, repliesAfterFirst, 'no additional sends on duplicate');
 });
 
-test('HTTP layer: handler exception still returns 200 (no Telegram retry storm)', async () => {
+test('classifier outage does not silence ordinary greetings', async () => {
   const d = makeDeps();
-  d.deps.classify = async () => { throw new Error('kaboom'); };
+  d.deps.classify = async () => { throw new Error('classifier unavailable'); };
   const res = makeRes();
   await processRequest({
     method: 'POST',
     headers: { 'x-telegram-bot-api-secret-token': 'test-webhook-secret' },
-    body: privateMessage({ message: { text: 'hello' } }),
+    body: privateMessage({ message: { text: 'Hi' }, update_id: 919191 }),
   }, res, async () => d.deps);
   assert.equal(res.code, 200);
-  assert.equal(res.body.ok, false);
+  assert.equal(res.body.ok, true);
+  assert.ok(textsTo(d.telegram, 555000111).some((text) => text.includes('AI chat reply to: Hi')));
+});
+
+test('conversation-store outage does not block an AI reply', async () => {
+  const d = makeDeps();
+  d.store.getConversation = async () => { throw new Error('Sheets temporarily unavailable'); };
+  d.store.appendConversation = async () => { throw new Error('Sheets temporarily unavailable'); };
+  await runStudentMessage(d, { message: { text: 'Hi there' } });
+  assert.ok(textsTo(d.telegram, 555000111).some((text) => text.includes('AI chat reply to: Hi there')));
+});
+
+test('dependency initialization failure is contained and returns a controlled response', async () => {
+  const res = makeRes();
+  await processRequest({
+    method: 'POST',
+    headers: { 'x-telegram-bot-api-secret-token': 'test-webhook-secret' },
+    body: privateMessage({ message: { text: 'Hi' }, update_id: 919192 }),
+  }, res, async () => { throw new Error('storage initialization failed'); });
+  assert.equal(res.code, 200);
+  assert.deepEqual(res.body, { ok: false, error: 'initialization_failed' });
 });
