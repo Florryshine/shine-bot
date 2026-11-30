@@ -235,6 +235,6 @@ test('dependency initialization failure is contained and returns a controlled re
     headers: { 'x-telegram-bot-api-secret-token': 'test-webhook-secret' },
     body: privateMessage({ message: { text: 'Hi' }, update_id: 919192 }),
   }, res, async () => { throw new Error('storage initialization failed'); });
-  assert.equal(res.code, 200);
+  assert.equal(res.code, 503);
   assert.deepEqual(res.body, { ok: false, error: 'initialization_failed' });
 });
