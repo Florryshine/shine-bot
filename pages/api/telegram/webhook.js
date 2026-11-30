@@ -381,7 +381,8 @@ export async function processRequest(req, res, depsProvider = defaultDeps) {
     deps = await depsProvider();
   } catch (error) {
     logger.error(`webhook dependency initialization failed for update ${updateId}: ${error.message}`);
-    return res.status(200).json({ ok: false, error: 'initialization_failed' });
+    // No update was marked as processed, so let Telegram retry this delivery.
+    return res.status(503).json({ ok: false, error: 'initialization_failed' });
   }
 
   // Phase 8: update deduplication (Telegram retries on timeout/failure).
