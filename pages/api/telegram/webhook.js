@@ -351,12 +351,11 @@ export async function processRequest(req, res, depsProvider = defaultDeps) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  // Phase 8: webhook secret validation. Telegram sends the secret we registered
-  // via setWebhook in the x-telegram-bot-api-secret-token header.
-  if (!appConfig.webhookSecret && appConfig.isProduction) {
-    logger.error('webhook disabled: TELEGRAM_WEBHOOK_SECRET is required in production');
-    return res.status(503).json({ error: 'Webhook security is not configured' });
-  }
+  // Telegram sends this header only when a secret was configured with setWebhook.
+  // Keep compatibility with the existing live bot: enforce the secret when one
+  // is configured, but do not disable all student replies on deployments that
+  // have not yet added TELEGRAM_WEBHOOK_SECRET. We can make it mandatory after
+  // the live webhook is deliberately migrated.
   if (appConfig.webhookSecret) {
     const got = req.headers['x-telegram-bot-api-secret-token'];
     if (got !== appConfig.webhookSecret) {
